@@ -4,7 +4,13 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 [Semantic Versioning](https://semver.org/)。
 
-## [Unreleased] [[compare]](https://github.com/ceynri/micloud-cli/compare/v0.5.1...HEAD)
+## [Unreleased] [[compare]](https://github.com/ceynri/micloud-cli/compare/v0.5.2...HEAD)
+
+## [0.5.2] - 2026-12-01 [[compare]](https://github.com/ceynri/micloud-cli/compare/v0.5.1...v0.5.2)
+
+### Fixed
+
+- 未登录或长效登录态已失效时，`whoami` 及其他非交互命令不再因静默续期等待满 20 秒超时：前置检查 `passToken`、直连 SSO 入口并在跳转至交互登录页或断网时立即中止；确认失效后写入 `session-expired` 标记并清理已确认 401 的旧 cookie，后续未登录调用秒级短路
 
 ## [0.5.1] - 2026-11-15 [[compare]](https://github.com/ceynri/micloud-cli/compare/v0.5.0...v0.5.1)
 
