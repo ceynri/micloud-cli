@@ -10,16 +10,22 @@ export interface AuthInfo {
   userId: string;
 }
 
-/** 未登录时会跳转到小米账号登录页的 i.mi.com 页面：交互登录与静默续期都打开它 */
+/** 未登录时会跳转到小米账号登录页的 i.mi.com 页面：交互登录与静默续期回退都打开它 */
 const LOGIN_URL = "https://i.mi.com/note/h5#/";
+/** 获取 SSO 续期入口（account.xiaomi.com/pass/serviceLogin?...），静默续期直连可跳过加载 H5 SPA */
+const SSO_LOGIN_API = "https://i.mi.com/api/user/login";
+/** 长效 passToken 所在域名 */
+const ACCOUNT_ORIGIN = "https://account.xiaomi.com";
 /** 校验 cookie 用的轻量接口（账号昵称），对所有 i.mi.com 服务通用 */
 const VALIDATE_URL = "https://i.mi.com/status/lite/profile";
 /** 首次使用时只读沿用其登录状态的旧版工具 */
 const LEGACY_APPS = ["mi-note-cli"];
 const LOGIN_TIMEOUT = 300_000;
 const POLL_INTERVAL = 2_000;
+const REFRESH_POLL_INTERVAL = 300;
 const REFRESH_TIMEOUT = 20_000;
 const VALIDATE_TIMEOUT = 10_000;
+const SSO_API_TIMEOUT = 5_000;
 const CHROME_VERSION = "131";
 
 /** 复制浏览器数据时跳过：可重建的缓存目录与单实例锁 */
@@ -47,6 +53,17 @@ function cookieFile(): string {
 function browserDataDir(): string {
   return join(getCacheDir(), "browser-data");
 }
+
+/** 标记 browser-data 中的长效登录态已确认失效，避免后续 whoami / 非交互命令反复拉起无头浏览器 */
+function sessionExpiredFile(): string {
+  return join(getCacheDir(), "session-expired");
+}
+
+type CookieStatus = "valid" | "invalid" | "error";
+type RefreshOutcome =
+  | { status: "ok"; cookie: string }
+  | { status: "unauthenticated" }
+  | { status: "error" };
 
 let refreshInFlight: Promise<AuthInfo | null> | null = null;
 let bootstrapChecked = false;
@@ -89,13 +106,21 @@ export async function ensureAuth(forceLogin = false): Promise<AuthInfo> {
 export async function peekAuth(): Promise<AuthInfo | null> {
   await bootstrapFromLegacy();
   const cached = await loadCachedCookie();
-  if (cached && (await validateCookie(cached))) return buildAuthInfo(cached);
+  if (cached && (await checkCookie(cached)) === "valid") return buildAuthInfo(cached);
   return null;
 }
 
 /** 先读有效缓存，失效时再静默续期；不触发交互式登录。 */
 export async function peekOrRefreshAuth(): Promise<AuthInfo | null> {
-  return (await peekAuth()) ?? (await refreshAuth());
+  await bootstrapFromLegacy();
+  const cached = await loadCachedCookie();
+  let knownInvalidCookie: string | undefined;
+  if (cached) {
+    const status = await checkCookie(cached);
+    if (status === "valid") return buildAuthInfo(cached);
+    if (status === "invalid") knownInvalidCookie = cached;
+  }
+  return await refreshAuthInternal(knownInvalidCookie);
 }
 
 /**
@@ -105,6 +130,7 @@ export async function peekOrRefreshAuth(): Promise<AuthInfo | null> {
 export async function clearAuthCache(): Promise<string> {
   const dir = getCacheDir();
   await rm(cookieFile(), { force: true });
+  await rm(sessionExpiredFile(), { force: true });
   await rm(browserDataDir(), { recursive: true, force: true });
   await ensurePrivateDir(dir);
   return dir;
@@ -115,22 +141,50 @@ export async function clearAuthCache(): Promise<string> {
  * 供客户端在请求遇 401 时作为续期回调调用；并发调用共享同一次续期。
  */
 export async function refreshAuth(): Promise<AuthInfo | null> {
-  refreshInFlight ??= doRefreshAuth().finally(() => {
+  return await refreshAuthInternal();
+}
+
+async function refreshAuthInternal(knownInvalidCookie?: string): Promise<AuthInfo | null> {
+  refreshInFlight ??= doRefreshAuth(knownInvalidCookie).finally(() => {
     refreshInFlight = null;
   });
   return await refreshInFlight;
 }
 
-async function doRefreshAuth(): Promise<AuthInfo | null> {
+async function doRefreshAuth(knownInvalidCookie?: string): Promise<AuthInfo | null> {
   await bootstrapFromLegacy();
-  const cookie = await silentRefreshCookie();
-  if (!cookie) {
-    // 其他进程可能刚刚完成续期并落盘；失败前再读一次缓存。
-    const cached = await loadCachedCookie();
-    return cached && (await validateCookie(cached)) ? buildAuthInfo(cached) : null;
+  const beforeCookie = await loadCachedCookie();
+  const knownInvalidToken = knownInvalidCookie
+    ? extractCookieValue(knownInvalidCookie, "serviceToken", false) || undefined
+    : undefined;
+
+  const outcome = await attemptSilentRefresh(knownInvalidToken);
+  if (outcome.status === "ok") {
+    await saveCookie(outcome.cookie);
+    return buildAuthInfo(outcome.cookie);
   }
-  await saveCookie(cookie);
-  return buildAuthInfo(cookie);
+
+  // 其他进程可能刚刚完成登录或续期并落盘；只有缓存发生变化时才重校验，避免重复校验同一个失效 cookie。
+  const afterCookie = await loadCachedCookie();
+  if (afterCookie && afterCookie !== beforeCookie && (await checkCookie(afterCookie)) === "valid") {
+    return buildAuthInfo(afterCookie);
+  }
+
+  // 确认浏览器内已无有效长效登录态（无 passToken 或被服务端跳往登录页）：
+  // 写下失效标记并清掉确认失效的旧 cookie，保留 browser-data（其中的 deviceId 有助于下次登录），
+  // 让后续未登录的 whoami / 非交互命令秒级返回，不再反复拉起无头浏览器。
+  if (outcome.status === "unauthenticated" && afterCookie === beforeCookie) {
+    if (await fileExists(browserDataDir())) {
+      await markSessionExpired();
+    }
+    if (
+      beforeCookie &&
+      (beforeCookie === knownInvalidCookie || (await checkCookie(beforeCookie)) === "invalid")
+    ) {
+      await rm(cookieFile(), { force: true });
+    }
+  }
+  return null;
 }
 
 /**
@@ -238,31 +292,130 @@ async function launchPersistentBrowser(
 }
 
 /**
- * 静默续期：复用持久化的浏览器数据目录，无头打开 i.mi.com，
+ * 判断页面是否已跳转到小米账号的交互式登录 / 安全验证页。
+ * 无头静默续期落到这类页面即意味着长效登录态已失效，必须人工介入，不必傻等超时。
+ */
+export function isInteractiveLoginUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    const isAccountHost =
+      url.hostname === "account.xiaomi.com" || url.hostname.endsWith(".account.xiaomi.com");
+    if (!isAccountHost) return false;
+    return (
+      url.pathname.startsWith("/fe/service/login") ||
+      url.pathname.startsWith("/fe/service/register") ||
+      url.pathname.startsWith("/fe/service/identity") ||
+      url.pathname.startsWith("/pass/auth/")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 向 i.mi.com 获取 SSO 续期入口（account.xiaomi.com/pass/serviceLogin?...）。
+ * 静默续期直连该地址可省去加载整个 H5 SPA 的时间；失败时返回 null 由调用方回退到 LOGIN_URL。
+ */
+async function fetchSsoLoginUrl(controller: AbortController): Promise<string | null> {
+  const timer = setTimeout(() => controller.abort(), SSO_API_TIMEOUT);
+  try {
+    const params = new URLSearchParams({
+      ts: String(Date.now()),
+      followUp: LOGIN_URL,
+      _locale: "zh_CN",
+    });
+    const resp = await fetch(`${SSO_LOGIN_API}?${params}`, { signal: controller.signal });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const json = (await resp.json()) as { data?: { loginUrl?: unknown } };
+    const loginUrl = json?.data?.loginUrl;
+    return typeof loginUrl === "string" && loginUrl.startsWith("https://") ? loginUrl : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 静默续期：复用持久化的浏览器数据目录，无头访问小米 SSO 入口，
  * 让浏览器用 account 域的长效 passToken 自动换发新的 serviceToken，提取并返回新 cookie。
  *
  * 仅当 browser-data 里的长效登录态仍有效时成功；失效则返回 null，由调用方回退到交互式 login。
  */
 export async function silentRefreshCookie(): Promise<string | null> {
-  if (!(await fileExists(browserDataDir()))) return null;
+  const outcome = await attemptSilentRefresh();
+  return outcome.status === "ok" ? outcome.cookie : null;
+}
+
+async function attemptSilentRefresh(knownInvalidServiceToken?: string): Promise<RefreshOutcome> {
+  if (!(await fileExists(browserDataDir()))) return { status: "unauthenticated" };
+  if (await fileExists(sessionExpiredFile())) return { status: "unauthenticated" };
+
+  const ssoController = new AbortController();
+  const ssoUrlPromise = fetchSsoLoginUrl(ssoController);
+
   let context: import("playwright").BrowserContext | undefined;
   try {
     context = await launchPersistentBrowser(true);
+
+    // 1. 浏览器内可能已有更新的有效 serviceToken（如 cookie 文件被删或另一进程刚续过期）
+    const existing = await extractCookies(context);
+    if (existing) {
+      const existingToken = extractCookieValue(existing, "serviceToken", false);
+      if (existingToken && existingToken !== knownInvalidServiceToken && (await checkCookie(existing)) === "valid") {
+        return { status: "ok", cookie: existing };
+      }
+    }
+
+    // 2. 没有 account.xiaomi.com 的长效 passToken，不可能完成静默续期，立即退出
+    const accountCookies = await context.cookies(ACCOUNT_ORIGIN);
+    if (!accountCookies.some((c) => c.name === "passToken" && c.value)) {
+      return { status: "unauthenticated" };
+    }
+
+    // 3. 直连 SSO 续期入口（用 waitUntil: "commit" 避免等待登录页/SPA 全量资源下载）
+    const targetUrl = (await ssoUrlPromise) ?? LOGIN_URL;
     const page = context.pages()[0] || (await context.newPage());
     const deadline = Date.now() + REFRESH_TIMEOUT;
-    await page.goto(LOGIN_URL, { waitUntil: "load", timeout: REFRESH_TIMEOUT }).catch(() => undefined);
+
+    let navFailed = false;
+    await page
+      .goto(targetUrl, { waitUntil: "commit", timeout: REFRESH_TIMEOUT, referer: "https://i.mi.com/" })
+      .catch(() => {
+        navFailed = true;
+      });
 
     while (true) {
       const cookieStr = await extractCookies(context);
-      if (cookieStr && (await validateCookie(cookieStr))) return cookieStr;
+      if (cookieStr) {
+        const token = extractCookieValue(cookieStr, "serviceToken", false);
+        if (token && token !== knownInvalidServiceToken && (await checkCookie(cookieStr)) === "valid") {
+          return { status: "ok", cookie: cookieStr };
+        }
+      }
+
+      const currentUrl = page.url();
+      // 已跳到交互式登录/安全验证页，无头模式绝不可能成功，立即退出
+      if (isInteractiveLoginUrl(currentUrl)) {
+        return { status: "unauthenticated" };
+      }
+      // 导航失败且停在空白页（如断网/DNS 失败），不必傻等 20 秒超时
+      if (navFailed && (!currentUrl || currentUrl === "about:blank")) {
+        return { status: "error" };
+      }
+
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return null;
-      await new Promise((r) => setTimeout(r, Math.min(POLL_INTERVAL, remaining)));
+      if (remaining <= 0) return { status: "error" };
+      await new Promise((r) => setTimeout(r, Math.min(REFRESH_POLL_INTERVAL, remaining)));
     }
   } catch {
-    return null;
+    return { status: "error" };
   } finally {
-    await context?.close();
+    ssoController.abort();
+    await context?.close().catch(() => undefined);
   }
 }
 
@@ -299,20 +452,33 @@ async function extractCookies(context: {
   return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
 }
 
-/** 校验 cookie 是否有效（能访问 i.mi.com 的账号接口） */
-export async function validateCookie(cookie: string): Promise<boolean> {
-  if (!/(?:^|;\s*)serviceToken=/.test(cookie)) return false;
+/** 校验 cookie 状态，区分明确失效（401/业务错）与网络/网关异常，避免离线时误删本地缓存 */
+async function checkCookie(cookie: string): Promise<CookieStatus> {
+  if (!/(?:^|;\s*)serviceToken=/.test(cookie)) return "invalid";
   try {
     const resp = await fetch(`${VALIDATE_URL}?ts=${Date.now()}`, {
       headers: buildHeaders(cookie),
       signal: AbortSignal.timeout(VALIDATE_TIMEOUT),
     });
-    if (!resp.ok) return false;
+    if (resp.status === 401 || resp.status === 403) {
+      await resp.body?.cancel().catch(() => undefined);
+      return "invalid";
+    }
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => undefined);
+      return "error";
+    }
     const data = (await resp.json()) as { code?: number; result?: string };
-    return data.code === 0 || data.result === "ok";
+    if (data.code === 0 || data.result === "ok") return "valid";
+    return typeof data.code === "number" ? "invalid" : "error";
   } catch {
-    return false;
+    return "error";
   }
+}
+
+/** 校验 cookie 是否有效（能访问 i.mi.com 的账号接口） */
+export async function validateCookie(cookie: string): Promise<boolean> {
+  return (await checkCookie(cookie)) === "valid";
 }
 
 /** 构建请求头；referer 取发起请求的服务页面（笔记 / 录音），与网页端一致 */
@@ -347,6 +513,17 @@ async function saveCookie(cookie: string): Promise<void> {
   await writeFile(cookieFile(), cookie, { encoding: "utf-8", mode: 0o600 });
   // mode 只对新建文件生效，已存在的旧文件需显式收紧
   await chmod(cookieFile(), 0o600);
+  await clearSessionExpired();
+}
+
+async function markSessionExpired(): Promise<void> {
+  await ensurePrivateDir(getCacheDir());
+  await writeFile(sessionExpiredFile(), "", { encoding: "utf-8", mode: 0o600 });
+  await chmod(sessionExpiredFile(), 0o600);
+}
+
+async function clearSessionExpired(): Promise<void> {
+  await rm(sessionExpiredFile(), { force: true });
 }
 
 async function ensurePrivateDir(dir: string): Promise<void> {

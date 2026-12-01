@@ -8,7 +8,13 @@ import { MiCloudHttp, MiApiError, AuthExpiredError, unwrapEnvelope } from "../..
 import { getConfigPath, loadSection, saveSection, resolveOutputPath } from "../../src/core/config.ts";
 import { finishBatch, setJsonMode, EXIT_PARTIAL_FAILURE } from "../../src/core/output.ts";
 import { buildWhoami } from "../../src/commands/account.ts";
-import type { AuthInfo } from "../../src/core/auth.ts";
+import {
+  clearAuthCache,
+  isInteractiveLoginUrl,
+  peekOrRefreshAuth,
+  type AuthInfo,
+} from "../../src/core/auth.ts";
+import { fileExists } from "../../src/core/utils.ts";
 
 const OLD_AUTH: AuthInfo = { cookie: "serviceToken=old; userId=u", serviceToken: "old", userId: "u" };
 const NEW_AUTH: AuthInfo = { cookie: "serviceToken=new; userId=u", serviceToken: "new", userId: "u" };
@@ -185,4 +191,63 @@ test("buildWhoami：会员等级换算回收站天数，用量明细带上中文
     usedDetail: { Recorder: { label: "录音备份", size: 30 }, NoteSize: { label: "NoteSize", size: 10 } },
   });
   assert.deepEqual(buildWhoami("u2"), { loggedIn: true, userId: "u2" });
+});
+
+// ============ 认证与静默续期快速路径 ============
+
+async function withCacheDir(t: { after: (fn: () => Promise<void>) => void }): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "micloud-auth-"));
+  const prev = process.env.MICLOUD_CACHE_DIR;
+  process.env.MICLOUD_CACHE_DIR = dir;
+  t.after(async () => {
+    if (prev === undefined) delete process.env.MICLOUD_CACHE_DIR;
+    else process.env.MICLOUD_CACHE_DIR = prev;
+    await rm(dir, { recursive: true, force: true });
+  });
+  return dir;
+}
+
+test("isInteractiveLoginUrl：准确识别交互登录/验证页，不误判 SSO 跳转中转页", () => {
+  assert.equal(isInteractiveLoginUrl("https://account.xiaomi.com/fe/service/login?sid=i.mi.com"), true);
+  assert.equal(isInteractiveLoginUrl("https://account.xiaomi.com/fe/service/login/password?sid=i.mi.com"), true);
+  assert.equal(isInteractiveLoginUrl("https://cn.account.xiaomi.com/fe/service/login?sid=i.mi.com"), true);
+  assert.equal(isInteractiveLoginUrl("https://account.xiaomi.com/fe/service/identity?sid=i.mi.com"), true);
+  assert.equal(isInteractiveLoginUrl("https://account.xiaomi.com/pass/auth/security?sid=i.mi.com"), true);
+
+  assert.equal(isInteractiveLoginUrl("https://account.xiaomi.com/pass/serviceLogin?sid=i.mi.com"), false);
+  assert.equal(isInteractiveLoginUrl("https://i.mi.com/sts?ticket=1"), false);
+  assert.equal(isInteractiveLoginUrl("https://i.mi.com/note/h5#/"), false);
+  assert.equal(isInteractiveLoginUrl("about:blank"), false);
+  assert.equal(isInteractiveLoginUrl("not-a-url"), false);
+});
+
+test("peekOrRefreshAuth：存在 session-expired 标记时直接短路，不拉起浏览器、不重复请求", async (t) => {
+  const cacheDir = await withCacheDir(t);
+  await mkdir(join(cacheDir, "browser-data"), { recursive: true });
+  await writeFile(join(cacheDir, "session-expired"), "", "utf-8");
+
+  // 无 cookie 且已有失效标记：零网络请求直接返回 null
+  const urls1 = mockFetch(t, () => {
+    throw new Error("should not fetch");
+  });
+  assert.equal(await peekOrRefreshAuth(), null);
+  assert.equal(urls1.length, 0);
+
+  // 有确认 401 失效的旧 cookie：校验一次后清掉旧 cookie，不重复校验也不拉起浏览器
+  await writeFile(join(cacheDir, "cookie"), OLD_AUTH.cookie, "utf-8");
+  const urls2 = mockFetch(t, () => new Response('{"R":401}', { status: 401 }));
+  assert.equal(await peekOrRefreshAuth(), null);
+  assert.equal(urls2.length, 1, "只校验一次旧 cookie，不再做重复校验");
+  assert.equal(await fileExists(join(cacheDir, "cookie")), false, "确认 401 失效的旧 cookie 应被清理");
+
+  // 网络/5xx 异常时绝不误删本地 cookie
+  await writeFile(join(cacheDir, "cookie"), OLD_AUTH.cookie, "utf-8");
+  mockFetch(t, () => new Response("bad gateway", { status: 502 }));
+  assert.equal(await peekOrRefreshAuth(), null);
+  assert.equal(await fileExists(join(cacheDir, "cookie")), true, "网关 5xx 不应误删本地 cookie");
+
+  // clearAuthCache 一并清理 session-expired
+  await clearAuthCache();
+  assert.equal(await fileExists(join(cacheDir, "session-expired")), false);
+  assert.equal(await fileExists(join(cacheDir, "browser-data")), false);
 });
